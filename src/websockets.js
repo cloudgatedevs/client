@@ -3,19 +3,18 @@
 //
 // Cloudgate exposes WebSocket channels at
 //   wss://{gateway-host}/ws/{environment}/{channel}
-// secured with HTTP Basic credentials passed via the
-// `Authorization` query parameter, plus an optional server-side
+// using Basic credentials, an IdP user access token, or anonymous
+// access, plus an optional server-side
 // `filter` (substring match on the emitted JSON payload).
 //
-// One manager holds ONE set of credentials and any number of
+// One manager holds one authentication configuration and any number of
 // channel connections. Each connection auto-reconnects with
 // exponential backoff.
 //
 //   const sockets = createCloudgateWebSockets({
 //     baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,      // origin, or origin/env
 //     environment: import.meta.env.VITE_ENVIRONMENT,         // "sbx" | "prod" | ""
-//     username: import.meta.env.VITE_CLOUDGATE_WS_USER,      // Basic auth user
-//     password: import.meta.env.VITE_CLOUDGATE_WS_PASSWORD,  // Basic auth password
+//     // Uses the app's configured Cloudgate IdP session by default.
 //   });
 //
 //   const key = sockets.connect("table-session", {
@@ -26,6 +25,8 @@
 //   sockets.disconnect(key);   // one channel
 //   sockets.dispose();         // everything, permanently
 // ============================================================
+
+import { findWebSocketAuth } from './websocket-auth.js';
 
 /** Base64-encode a UTF-8 string in both browsers and Node. */
 function toBase64(text) {
@@ -81,8 +82,18 @@ export function parseWebSocketBase(apiBase) {
  *        Wire this to an env var, e.g. `VITE_CLOUDGATE_WS_USER`.
  * @param {string} [options.password] Basic-auth password.
  *        Wire this to an env var, e.g. `VITE_CLOUDGATE_WS_PASSWORD`.
+ * @param {"basic"|"idp"|"anonymous"} [options.authentication]
+ *        Defaults to IdP using the configured Cloudgate browser session.
+ *        Basic and anonymous access must be selected explicitly. No fallback
+ *        to another method when authentication fails.
+ * @param {object} [options.auth] Explicit Cloudgate auth manager (also for Node/SSR).
+ * @param {string | (() => string | null | undefined | Promise<string | null | undefined>)} [options.accessToken]
+ *        IdP app-user token, or a callback read on every (re)connect.
+ *        Use () => auth.ensureAccessToken() to refresh expiring tokens.
  * @param {number} [options.connectionTimeoutMs=15000] Abort a CONNECTING
- *        socket after this long and schedule a reconnect.
+ *        socket or token lookup after this long and schedule a reconnect.
+ * @param {number} [options.authenticationTimeoutMs=10000] Time to wait for
+ *        the server's IdP authentication acknowledgement after opening.
  * @param {object} [options.reconnect]
  * @param {number} [options.reconnect.maxAttempts=5]
  * @param {number} [options.reconnect.initialDelayMs=1000] Doubles per attempt.
@@ -97,7 +108,11 @@ export function createCloudgateWebSockets({
   environment,
   username = "",
   password = "",
+  authentication,
+  accessToken,
+  auth,
   connectionTimeoutMs = 15000,
+  authenticationTimeoutMs = 10000,
   reconnect = {},
   WebSocket: WebSocketImpl,
   logger = console,
@@ -109,6 +124,13 @@ export function createCloudgateWebSockets({
       : String(environment).trim().replace(/^\/+|\/+$/g, "");
   const user = String(username ?? "").trim();
   const pass = String(password ?? "").trim();
+  const method = authentication ?? "idp";
+  if (!["basic", "idp", "anonymous"].includes(method)) {
+    throw new Error('authentication must be "basic", "idp", or "anonymous"');
+  }
+  if (method === "basic" && (!user || !pass)) {
+    throw new Error("Basic WebSocket authentication requires a username and password");
+  }
   const maxReconnectAttempts = reconnect.maxAttempts ?? 5;
   const initialDelayMs = reconnect.initialDelayMs ?? 1000;
   const maxDelayMs = reconnect.maxDelayMs ?? 30000;
@@ -118,18 +140,17 @@ export function createCloudgateWebSockets({
   const warn = logger === false ? () => {} : (logger.warn ?? log).bind(logger);
   const error = logger === false ? () => {} : (logger.error ?? log).bind(logger);
 
-  /** @type {Map<string, { socket: any, connectTimeout?: any, closeWhenOpen?: boolean }>} */
+  /** Includes pending asynchronous token lookups, not just live sockets. */
   const sockets = new Map();
   /** @type {Map<string, number>} */
   const reconnectAttempts = new Map();
-  /** @type {Set<string>} */
-  const pendingKeys = new Set();
+  const reconnectTimers = new Map();
   /** @type {Map<string, { channel: string, filter?: string, onMessage: Function, onStatus?: Function }>} */
   const subscriptions = new Map();
   let disposed = false;
 
   function credentialsQuery() {
-    if (!user || !pass) return null;
+    if (method !== "basic") return null;
     return `Basic ${toBase64(`${user}:${pass}`)}`;
   }
 
@@ -170,16 +191,25 @@ export function createCloudgateWebSockets({
     const state = sockets.get(key);
     if (!state) return;
     sockets.delete(key);
-    if (state.connectTimeout) clearTimeout(state.connectTimeout);
+    clearTimeout(state.timer);
+    state.unsubscribeAuth?.();
     const socket = state.socket;
+    if (!socket) return;
     try {
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;
       socket.onclose = null;
       if (socket.readyState === WS.CONNECTING) {
-        state.closeWhenOpen = true;
-        sockets.set(key, state); // let onopen close it
+        // Some implementations cannot close during the handshake. A late open
+        // must close only this old socket, never a replacement subscription.
+        socket.onopen = () => {
+          socket.onopen = null;
+          socket.onclose = null;
+          socket.close();
+        };
+        socket.onclose = () => { socket.onopen = null; socket.onclose = null; };
+        socket.close();
       } else if (socket.readyState === WS.OPEN) {
         socket.close();
       }
@@ -189,7 +219,7 @@ export function createCloudgateWebSockets({
   }
 
   function tryReconnect(key) {
-    if (disposed || !subscriptions.has(key)) return;
+    if (disposed || !subscriptions.has(key) || sockets.has(key) || reconnectTimers.has(key)) return;
     const attempts = (reconnectAttempts.get(key) ?? 0) + 1;
     if (attempts > maxReconnectAttempts) {
       warn(`[CloudgateWS] Gave up on ${key} after ${maxReconnectAttempts} attempts`);
@@ -199,26 +229,18 @@ export function createCloudgateWebSockets({
     reconnectAttempts.set(key, attempts);
     const delay = Math.min(initialDelayMs * 2 ** (attempts - 1), maxDelayMs);
     log(`[CloudgateWS] Reconnecting ${key} in ${delay}ms (attempt ${attempts}/${maxReconnectAttempts})`);
-    notifyStatus(key, "reconnecting");
-    setTimeout(() => {
+    reconnectTimers.set(key, setTimeout(() => {
+      reconnectTimers.delete(key);
       if (disposed) return;
       const sub = subscriptions.get(key);
       if (!sub) return;
       open(key, sub);
-    }, delay);
+    }, delay));
+    notifyStatus(key, "reconnecting");
   }
 
   function open(key, sub) {
-    if (disposed) return;
-    if (pendingKeys.has(key)) return;
-    const existing = sockets.get(key);
-    if (
-      existing &&
-      (existing.socket.readyState === WS.OPEN ||
-        existing.socket.readyState === WS.CONNECTING)
-    ) {
-      return;
-    }
+    if (disposed || !subscriptions.has(key) || sockets.has(key)) return;
 
     if (!WS) {
       error("[CloudgateWS] No WebSocket implementation available");
@@ -230,95 +252,127 @@ export function createCloudgateWebSockets({
       return;
     }
 
-    closeConnection(key);
-    pendingKeys.add(key);
+    clearTimeout(reconnectTimers.get(key));
+    reconnectTimers.delete(key);
+    const state = { socket: null, timer: undefined, ready: false };
+    sockets.set(key, state);
+    const isCurrent = () => !disposed && sockets.get(key) === state && subscriptions.has(key);
+
+    function fail(message) {
+      if (!isCurrent()) return;
+      // Token providers, WebSocket errors and close reasons can contain secrets.
+      // Log only our own diagnostic text.
+      error(`[CloudgateWS] ${message} for ${key}`);
+      closeConnection(key);
+      notifyStatus(key, "closed");
+      tryReconnect(key);
+    }
+
+    function ready() {
+      state.ready = true;
+      clearTimeout(state.timer);
+      reconnectAttempts.delete(key);
+      log(`[CloudgateWS] Connected ${key}`);
+      notifyStatus(key, "open");
+    }
+
+    state.timer = setTimeout(() => fail("Connection or token lookup timeout"), connectionTimeoutMs);
     log(`[CloudgateWS] Connecting ${key} to ${maskUrl(url)}`);
     notifyStatus(key, "connecting");
 
-    let state;
-    try {
-      const socket = new WS(url);
-      state = { socket };
-      sockets.set(key, state);
+    function startSocket(token) {
+      if (!isCurrent()) return;
+      try {
+        const socket = new WS(url);
+        state.socket = socket;
 
-      state.connectTimeout = setTimeout(() => {
-        if (socket.readyState === WS.CONNECTING) {
-          error(`[CloudgateWS] Connection timeout for ${key}`);
-          pendingKeys.delete(key);
-          try {
-            socket.close();
-          } catch {
-            /* noop */
+        socket.onopen = () => {
+          if (!isCurrent()) return;
+          if (method === "idp") {
+            clearTimeout(state.timer);
+            state.timer = setTimeout(() => fail("IdP authentication timeout"), authenticationTimeoutMs);
+            notifyStatus(key, "authenticating");
+            if (!isCurrent()) return;
+            try {
+              socket.send(JSON.stringify({ type: "authenticate", token }));
+              token = null;
+            } catch {
+              fail("Could not send IdP authentication");
+            }
+          } else {
+            ready();
           }
-          tryReconnect(key);
-        }
-      }, connectionTimeoutMs);
+        };
 
-      socket.onopen = () => {
-        if (state.closeWhenOpen) {
-          sockets.delete(key);
-          pendingKeys.delete(key);
-          socket.onclose = null;
-          socket.close();
+        socket.onmessage = (event) => {
+          if (!isCurrent()) return;
+          const data = event?.data;
+          if (typeof data !== "string") return;
+          let payload = data;
+          try {
+            payload = JSON.parse(data);
+          } catch {
+            /* non-JSON frames are delivered as raw strings */
+          }
+          if (!state.ready) {
+            if (method === "idp" && payload?.type === "authenticated" && Object.keys(payload).length === 1) ready();
+            return; // Never deliver authentication frames or data before acknowledgement.
+          }
+          try {
+            subscriptions.get(key)?.onMessage(payload, { channel: sub.channel, filter: sub.filter, key });
+          } catch (err) {
+            error("[CloudgateWS] onMessage handler threw", err);
+          }
+        };
+
+        socket.onerror = () => fail("WebSocket connection error");
+
+        socket.onclose = (event) => {
+          if (!isCurrent()) return;
+          log(`[CloudgateWS] Closed ${key}`, event?.code ?? "");
+          closeConnection(key);
+          notifyStatus(key, "closed");
+          tryReconnect(key);
+        };
+      } catch {
+        fail("Failed to connect");
+      }
+    }
+
+    if (method === "idp") {
+      Promise.resolve().then(() => {
+        if (!isCurrent()) return null;
+        if (accessToken !== undefined) return typeof accessToken === "function" ? accessToken() : accessToken;
+        const session = auth ?? findWebSocketAuth(url);
+        if (!session) return null;
+        let identity = session.getUser?.()?.id;
+        state.unsubscribeAuth = session.subscribe?.(current => {
+          const nextIdentity = current?.user?.id;
+          if (!current || (identity != null && nextIdentity !== identity)) {
+            fail("IdP session changed");
+          }
+          identity = nextIdentity;
+        });
+        return session.ensureAccessToken?.() ?? session.getAccessToken?.();
+      }).then(value => {
+        if (!isCurrent()) return;
+        const token = typeof value === "string" ? value.trim().replace(/^Bearer\s+/i, "").trim() : "";
+        if (!token) { fail("IdP access token unavailable"); return; }
+        if (new TextEncoder().encode(JSON.stringify({ type: "authenticate", token })).length > 16 * 1024) {
+          fail("IdP authentication message exceeds 16 KiB");
           return;
         }
-        log(`[CloudgateWS] Connected ${key}`);
-        pendingKeys.delete(key);
-        if (state.connectTimeout) {
-          clearTimeout(state.connectTimeout);
-          state.connectTimeout = undefined;
-        }
-        reconnectAttempts.delete(key);
-        notifyStatus(key, "open");
-      };
-
-      socket.onmessage = (event) => {
-        const data = event?.data;
-        if (typeof data !== "string") return;
-        let payload = data;
-        try {
-          payload = JSON.parse(data);
-        } catch {
-          /* non-JSON frames are delivered as raw strings */
-        }
-        try {
-          sub.onMessage(payload, { channel: sub.channel, filter: sub.filter, key });
-        } catch (err) {
-          error("[CloudgateWS] onMessage handler threw", err);
-        }
-      };
-
-      socket.onerror = (event) => {
-        error(`[CloudgateWS] Error ${key}`, event?.message ?? event?.type ?? event);
-        pendingKeys.delete(key);
-        if (state.connectTimeout) {
-          clearTimeout(state.connectTimeout);
-          state.connectTimeout = undefined;
-        }
-      };
-
-      socket.onclose = (event) => {
-        log(`[CloudgateWS] Closed ${key}`, event?.code ?? "", event?.reason ?? "");
-        pendingKeys.delete(key);
-        if (state.connectTimeout) {
-          clearTimeout(state.connectTimeout);
-          state.connectTimeout = undefined;
-        }
-        sockets.delete(key);
-        notifyStatus(key, "closed");
-        tryReconnect(key);
-      };
-    } catch (err) {
-      error(`[CloudgateWS] Failed to connect ${key}`, err);
-      pendingKeys.delete(key);
-      tryReconnect(key);
+        startSocket(token);
+      }).catch(() => fail("Could not obtain IdP access token"));
+    } else {
+      startSocket(null);
     }
   }
 
   return {
-    /** True when username + password were provided. */
+    /** Whether a credential source is available for the chosen method (not validation). */
     get hasCredentials() {
-      return Boolean(user && pass);
+      return method === "basic" || (method === "idp" && Boolean(auth || findWebSocketAuth(parseWebSocketBase(getBase())?.wsOrigin) || typeof accessToken === "function" || (typeof accessToken === "string" && accessToken.trim())));
     },
 
     /**
@@ -332,7 +386,7 @@ export function createCloudgateWebSockets({
      * @param {string} [opts.filter] Server-side payload filter,
      *        e.g. '"Id":31' or '"table_session_id":31'.
      * @param {(payload: unknown, meta: { channel: string, filter?: string, key: string }) => void} opts.onMessage
-     * @param {(status: "connecting"|"open"|"closed"|"reconnecting"|"failed") => void} [opts.onStatus]
+     * @param {(status: "connecting"|"authenticating"|"open"|"closed"|"reconnecting"|"failed") => void} [opts.onStatus]
      * @returns {string} connection key
      */
     connect(channel, { filter, onMessage, onStatus } = {}) {
@@ -350,7 +404,8 @@ export function createCloudgateWebSockets({
     disconnect(key) {
       subscriptions.delete(key);
       reconnectAttempts.delete(key);
-      pendingKeys.delete(key);
+      clearTimeout(reconnectTimers.get(key));
+      reconnectTimers.delete(key);
       closeConnection(key);
     },
 

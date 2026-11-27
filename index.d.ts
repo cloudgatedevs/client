@@ -50,6 +50,21 @@ export interface CloudgateClientOptions {
    * request — e.g. `() => auth.authHeader()` to attach the IdP bearer token.
    */
   headers?: Record<string, string> | (() => Record<string, string>);
+  /** Discover this app's proxy without embedding API credentials in the browser. */
+  appProxy?: CloudgateAppProxyOptions;
+  /** Attach and refresh the signed-in user's bearer; retry a 401 only once. */
+  auth?: CloudgateAuth;
+  /** Optional IdP session check when refresh fails but the stored token still looks valid. */
+  verifySession?: () => Promise<unknown>;
+}
+
+export interface CloudgateAppProxyOptions {
+  tenancyName: string;
+  webAppId?: string;
+  /** Public IdP API origin. Defaults to the gateway origin. */
+  apiUrl?: string;
+  /** Override the configured app and environment, for example from published app metadata. */
+  resolveIdentity?: () => Promise<{ webAppId: string; environment: string }>;
 }
 
 export interface RequestOptions {
@@ -139,6 +154,8 @@ export interface CloudgateAuthOptions {
   idpBaseUrl: string;
   /** API base for Refresh calls; defaults to idpBaseUrl. */
   idpApiUrl?: string;
+  /** Workflow gateway allowed to use this browser session for WebSockets (API origin is also allowed). */
+  gatewayUrl?: string;
   /**
    * Tenancy name. Falls back to the ?idp_tenant / ?tenant query param,
    * then the current subdomain.
@@ -234,6 +251,7 @@ export function createCloudgateAuth(options: CloudgateAuthOptions): CloudgateAut
 
 export type CloudgateWsStatus =
   | "connecting"
+  | "authenticating"
   | "open"
   | "closed"
   | "reconnecting"
@@ -260,8 +278,24 @@ export interface CloudgateWebSocketsOptions {
   username?: string;
   /** Basic-auth password — wire to an env var, e.g. VITE_CLOUDGATE_WS_PASSWORD. */
   password?: string;
-  /** Abort a CONNECTING socket after this long (default 15000). */
+  /**
+   * Defaults to "idp" using this app's configured Cloudgate browser session.
+   * Basic and anonymous connections must select their mode explicitly.
+   * Authentication failures never fall back to a different method.
+   */
+  authentication?: "basic" | "idp" | "anonymous";
+  /** Explicit session manager; required for automatic token refresh in Node/SSR or with custom auth. */
+  auth?: Pick<CloudgateAuth, "ensureAccessToken" | "getAccessToken"> & Partial<Pick<CloudgateAuth, "subscribe" | "getUser">>;
+  /**
+   * Optional token override, or a sync/async callback read on every reconnect.
+   * Prefer () => auth.ensureAccessToken() to refresh expired tokens.
+   * Sent in the first WebSocket message, never in the URL.
+   */
+  accessToken?: string | (() => string | null | undefined | Promise<string | null | undefined>);
+  /** Abort a pending token lookup or CONNECTING socket after this long (default 15000). */
   connectionTimeoutMs?: number;
+  /** Wait for IdP authentication acknowledgement after opening (default 10000). */
+  authenticationTimeoutMs?: number;
   reconnect?: {
     /** Default 5. */
     maxAttempts?: number;
@@ -277,7 +311,7 @@ export interface CloudgateWebSocketsOptions {
 }
 
 export interface CloudgateWebSockets {
-  /** True when username + password were provided. */
+  /** Credentials are configured for the chosen method; this does not validate them. */
   readonly hasCredentials: boolean;
   /**
    * Subscribe to a channel (e.g. "table-session"). Returns the connection
@@ -303,8 +337,8 @@ export interface CloudgateWebSockets {
 
 /**
  * Create a WebSocket manager for Cloudgate live channels
- * (wss://{host}/ws/{env}/{channel}). One manager holds one set of Basic
- * credentials and any number of channel subscriptions.
+ * (wss://{host}/ws/{env}/{channel}). One manager uses Basic, IdP or anonymous
+ * authentication for any number of channel subscriptions.
  *
  * @example
  * import { createCloudgateWebSockets } from "@cloudgatedevs/cloudgate-client";
@@ -312,8 +346,7 @@ export interface CloudgateWebSockets {
  * const sockets = createCloudgateWebSockets({
  *   baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,
  *   environment: import.meta.env.VITE_ENVIRONMENT,
- *   username: import.meta.env.VITE_CLOUDGATE_WS_USER,
- *   password: import.meta.env.VITE_CLOUDGATE_WS_PASSWORD,
+ *   // Uses this app's configured Cloudgate IdP session by default.
  * });
  *
  * const key = sockets.connect("table-session", {

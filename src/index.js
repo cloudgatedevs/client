@@ -14,6 +14,8 @@
 // ============================================================
 
 /** Error thrown for non-2xx gateway responses. */
+import { createAppProxyResolver } from './app-proxy.js';
+
 export class CloudgateError extends Error {
   /**
    * @param {string} message
@@ -107,6 +109,10 @@ function unwrapValue(d) {
  * @param {Record<string,string> | (() => Record<string,string>)} [options.headers]
  *        Extra headers on every request — pass a function to compute them per
  *        request (e.g. `() => auth.authHeader()` to attach the IdP bearer).
+ * @param {object} [options.appProxy] Public discovery configuration: tenancyName, webAppId,
+ *        optional apiUrl and async resolveIdentity returning { webAppId, environment }.
+ * @param {object} [options.auth] Cloudgate auth helper for bearer attachment and one refresh retry.
+ * @param {() => Promise<unknown>} [options.verifySession] Optional IdP check after failed refresh.
  */
 export function createCloudgateClient({
   baseUrl,
@@ -117,6 +123,9 @@ export function createCloudgateClient({
   timeoutMs = 30000,
   fetch: fetchImpl,
   headers: defaultHeaders = {},
+  appProxy,
+  auth,
+  verifySession,
 } = {}) {
   const origin = String(baseUrl ?? "").trim().replace(/\/$/, "");
   if (!origin) throw new CloudgateError("baseUrl is required");
@@ -136,6 +145,8 @@ export function createCloudgateClient({
   }
 
   const signingEnabled = Boolean(key && secret);
+  const resolveTarget = createAppProxyResolver({ baseUrl: origin, environment: envSegment, appProxy,
+    fetchImpl: doFetch, timeoutMs, ErrorType: CloudgateError });
 
   /**
    * Perform a request against the gateway.
@@ -153,7 +164,7 @@ export function createCloudgateClient({
    * @returns {Promise<any>} the response payload
    * @throws  {CloudgateError} on non-2xx responses, timeouts and network errors
    */
-  async function request(path, opts = {}) {
+  async function send(path, opts, target) {
     const {
       method = "GET",
       params,
@@ -163,7 +174,10 @@ export function createCloudgateClient({
       raw = false,
     } = opts;
 
-    const url = new URL(base + (String(path).startsWith("/") ? path : `/${path}`));
+    const targetBase = [target.baseUrl, target.environment, basePathSegment].filter(Boolean).join('/');
+    const url = new URL(targetBase + (String(path).startsWith("/") ? path : `/${path}`));
+    if (target.proxy && (url.origin !== new URL(targetBase).origin || !url.pathname.startsWith(new URL(targetBase).pathname + '/')))
+      throw new CloudgateError('Use a workflow route within this app proxy.');
     if (params && typeof params === "object") {
       for (const [k, v] of Object.entries(params)) {
         if (v !== undefined && v !== null) url.searchParams.append(k, String(v));
@@ -184,9 +198,17 @@ export function createCloudgateClient({
       ...(bodyStr ? { "Content-Type": "application/json" } : {}),
       ...baseHeaders,
       ...headers,
+      ...auth?.authHeader?.(),
     };
 
-    if (signingEnabled) {
+    if (target.proxy) {
+      for (const name of Object.keys(reqHeaders)) {
+        if (/^(x-api-key|x-timestamp|x-authentication-signature)$/i.test(name)) delete reqHeaders[name];
+      }
+      if (!Object.entries(reqHeaders).some(([name, value]) => /^authorization$/i.test(name) && /^Bearer\s+\S+/i.test(value)))
+        throw new CloudgateError('Sign in before calling the Cloudgate app proxy.', { status: 401 });
+    }
+    if (signingEnabled && !target.proxy) {
       // Sign exactly what we send: timestamp + VERB + path(incl. query) + body
       const timestamp = Date.now();
       const signedPath = url.pathname + url.search;
@@ -212,6 +234,7 @@ export function createCloudgateClient({
         headers: reqHeaders,
         body: bodyStr || undefined,
         signal: controller.signal,
+        ...(target.proxy ? { credentials: 'omit', redirect: 'error' } : {}),
       });
     } catch (err) {
       const aborted = err?.name === "AbortError";
@@ -235,9 +258,26 @@ export function createCloudgateClient({
     return raw ? value : unwrapValue(value);
   }
 
+  async function request(path, opts = {}) {
+    const target = await resolveTarget();
+    await auth?.ensureAccessToken?.();
+    const sent = auth?.authHeader?.().Authorization;
+    try { return await send(path, opts, target); }
+    catch (error) {
+      if (error?.status !== 401 || !sent || !auth) throw error;
+      const rotated = auth.authHeader?.().Authorization;
+      const refreshed = rotated && rotated !== sent ? true : await auth.refresh?.();
+      const latest = auth.authHeader?.().Authorization;
+      if (refreshed || (latest && latest !== sent)) return send(path, opts, target);
+      if (!auth.isAuthenticated?.()) auth.logout?.({ redirectToLogin: false });
+      else await verifySession?.();
+      throw error;
+    }
+  }
+
   return {
     /** True when requests are HMAC-signed (key + secret provided). */
-    signingEnabled,
+    signingEnabled: signingEnabled && !/\/api\/app-proxy\//.test(origin),
     /** The effective base URL requests are made against ({origin}[/env][/basePath]). */
     baseUrl: base,
     /** The environment segment in use ("" when none was given). */

@@ -1,5 +1,46 @@
 # @cloudgatedevs/cloudgate-client
 
+## App proxy (0.7.1)
+
+Browser wallets can use Cloudgate's per-app proxy without shipping an API key or secret:
+
+```js
+import { createCloudgateAuth, createCloudgateClient } from '@cloudgatedevs/cloudgate-client';
+
+const auth = createCloudgateAuth({
+  idpBaseUrl: 'https://idp.cloudgate.dev',
+  idpApiUrl: 'https://rainfin.cloudgate.dev',
+  tenancyName: 'rainfin',
+});
+const client = createCloudgateClient({
+  baseUrl: 'https://rainfin.cloudgate.dev',
+  environment: 'sbx',
+  auth,
+  appProxy: { tenancyName: 'rainfin', webAppId: '12345678-1234-4234-8234-123456789abc' },
+});
+await auth.init();
+const balance = await client.get('/account/balance');
+```
+
+Enable the proxy and save its credentials in Cloudgate's web-app settings. The client reads the public
+`/api/idp/{tenant}/website` switch anonymously and derives
+`/api/app-proxy/{tenant}/{webAppId}/{sbx|prod}` from the existing gateway origin. Use `appProxy.apiUrl`
+when the IdP API has a separate origin. `appProxy.resolveIdentity` may return a published web-app ID
+and environment to override build-time defaults. Discovery is shared and cached for 30 seconds per
+app/environment. Invalid settings or network errors stop the request; they never trigger a direct fallback.
+Older servers without the switch, or an explicitly disabled proxy, retain direct gateway routing.
+
+Explicit proxy base URLs also work. Proxy requests require a bearer token and discard all API-key,
+timestamp and HMAC headers, even if supplied by the caller. Their cookies and redirects are disabled.
+With `auth`, the client refreshes before expiry and retries a 401 once. A workflow refusal after a
+successful refresh does not log the user out. `verifySession` is an optional IdP check when refresh
+fails but the stored bearer still looks valid. Authentication and WebSockets continue to use direct
+Cloudgate endpoints. Existing clients without `appProxy` or `auth` keep their original behavior.
+
+`baseUrl` is the gateway origin (or explicit proxy base); supply `sbx`/`prod` separately as `environment`.
+`client.baseUrl` reports the configured URL, not the discovered target. `signingEnabled` reports whether
+direct requests can be signed; discovered proxy requests never use signing credentials.
+
 Tiny, **dependency-free** client for [Cloudgate](https://cloudgate.dev) workflow-API
 gateways, with the standard HMAC-SHA512 request signing built in.
 Works in the **browser** and in **Node 18+** — no axios, no build step.
@@ -189,13 +230,46 @@ try {
 
 ## WebSockets (live workflow events)
 
-Cloudgate workflows can push to WebSocket channels (`wss://{host}/ws/{env}/{channel}`),
-secured with Basic credentials passed as an `Authorization` query parameter.
-`createCloudgateWebSockets` manages any number of channel subscriptions with one
-set of credentials, reconnecting automatically with exponential backoff.
+Cloudgate workflows can push to WebSocket channels (`wss://{host}/ws/{env}/{channel}`).
+`createCloudgateWebSockets` supports Basic credentials, an IdP app-user token,
+or anonymous access, and reconnects automatically with exponential backoff.
+One manager uses one authentication method for all its channels.
 
-Set two new env vars in your app (any names you like — the package takes plain
-options; these are the recommended convention):
+**IdP is the default.** In a browser, the SDK finds the session created by
+`createCloudgatePlatform` or `createCloudgateAuth` for the same API/gateway origin.
+It refreshes the token on connection/reconnection and closes the stream on logout.
+Existing calls that pass only `baseUrl`, `environment`, or old Basic credentials now
+use the signed-in IdP user; username/password values are ignored unless Basic is
+explicitly selected. Enable **IdP User Authentication** on the Cloudgate channel.
+
+```js
+const sockets = createCloudgateWebSockets({
+  baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,
+  environment: import.meta.env.VITE_CLOUDGATE_API_ENV,
+});
+```
+
+The platform client already registers its configured `gatewayUrl`. If you create
+the auth helper directly and the gateway differs from `idpApiUrl`, pass
+`gatewayUrl` to `createCloudgateAuth` too. The SDK does not send an automatically
+discovered token to an unrelated origin. With custom auth, multiple sessions on
+the same gateway, or Node/SSR, pass `auth: yourAuthManager` or an `accessToken`
+callback explicitly. Node never uses a process-wide default user.
+
+| App connection | Client configuration | WebSocket setting in Cloudgate |
+| --- | --- | --- |
+| App without user login, using channel credentials | `authentication: "basic"`, `username`, `password` | Enable Basic Authentication |
+| Signed-in app user | `authentication: "idp"`, `accessToken` | Enable IdP User Authentication |
+| Public data stream without login or credentials | `authentication: "anonymous"` | Allow Anonymous |
+
+Basic and IdP can both be enabled on the same Cloudgate channel; each connection
+uses one of them. Allow Anonymous makes that channel public.
+
+### Basic authentication — no user login required
+
+Select `authentication: "basic"` for custom apps using channel credentials,
+independent of the app user's login. This is required when upgrading from the
+previous default:
 
 ```bash
 # .env
@@ -207,6 +281,7 @@ VITE_CLOUDGATE_WS_PASSWORD=yourPassword
 import { createCloudgateWebSockets } from "@cloudgatedevs/cloudgate-client";
 
 export const sockets = createCloudgateWebSockets({
+  authentication: "basic",
   baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,   // https://acme.cloudgate.dev
   environment: import.meta.env.VITE_ENVIRONMENT,     // sbx | prod
   username: import.meta.env.VITE_CLOUDGATE_WS_USER,
@@ -221,7 +296,7 @@ const a = sockets.connect("table-session", {
 const b = sockets.connect("order-items", {
   filter: `"table_session_id":${sessionId}`,
   onMessage: (payload) => refetchOrders(),
-  onStatus: (s) => console.log("order-items:", s), // connecting|open|closed|reconnecting|failed
+  onStatus: (s) => console.log("order-items:", s),
 });
 
 // Later:
@@ -230,8 +305,75 @@ sockets.disconnectAll(); // all of them (manager stays usable)
 sockets.dispose();       // all of them, permanently
 ```
 
+Basic credentials in a browser app are visible to its visitors, including when
+configured with Vite env variables. Use this mode for streams those visitors
+are allowed to receive.
+
+### IdP authentication — use the signed-in app user
+
+Pass the app's existing `createCloudgateAuth` instance through a token callback:
+
+```js
+const userSockets = createCloudgateWebSockets({
+  baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,
+  environment: import.meta.env.VITE_CLOUDGATE_API_ENV,
+  authentication: "idp",
+  accessToken: () => auth.ensureAccessToken(),
+});
+
+const key = userSockets.connect("orders", {
+  onMessage: (payload) => updateOrders(payload),
+  onStatus: (status) => console.log(status),
+});
+
+// Close user subscriptions when the app signs out. Subscribe again after login.
+const stopWatchingAuth = auth.subscribe(session => {
+  if (!session) userSockets.disconnectAll();
+});
+// On app teardown: stopWatchingAuth(); userSockets.dispose();
+```
+
+`accessToken` accepts a token string or a synchronous/asynchronous callback.
+Prefer the callback: it is read on every reconnect, and `ensureAccessToken()`
+refreshes expired or expiring tokens without redirecting to login.
+Use an **IdP app-user access token** from the same workspace, not a management
+token or refresh token. The WebSocket manager itself never starts a login flow.
+
+The client sends `{"type":"authenticate","token":"…"}` as its first message.
+Tokens are never added to the WebSocket URL. The status is `authenticating`
+until the server replies with `{"type":"authenticated"}`, then becomes `open`.
+The acknowledgement is consumed by the SDK and does not reach `onMessage`.
+The server closes an expired-token connection; the reconnect reads a fresh token.
+If a token is missing or rejected, retries are bounded by `reconnect.maxAttempts`.
+There is no fallback to Basic or anonymous access after an IdP failure.
+
+### Anonymous access — no login or credentials
+
+```js
+const publicSockets = createCloudgateWebSockets({
+  baseUrl: import.meta.env.VITE_CLOUDGATE_API_URL,
+  environment: import.meta.env.VITE_CLOUDGATE_API_ENV,
+  authentication: "anonymous",
+});
+publicSockets.connect("public-updates", {
+  onMessage: (payload) => updatePublicStream(payload),
+});
+```
+
+Explicit Basic or anonymous mode ignores any `accessToken` callback, so neither
+depends on a user session. Omitting `authentication` always selects IdP.
+A missing session fails without falling back to Basic or anonymous.
+
 Notes:
 
+- Use `wss://` (or an HTTPS base URL) outside local development.
+- IdP identifies who may connect to the channel. It does not make its messages
+  user-specific; the optional `filter` is not an access-control rule.
+- `connectionTimeoutMs` includes token lookup and opening the socket (default
+  15 seconds). `authenticationTimeoutMs` bounds the IdP acknowledgement wait
+  (default 10 seconds).
+- Status values: `connecting`, `authenticating` (IdP only), `open`, `closed`,
+  `reconnecting`, `failed`.
 - `baseUrl` accepts a **function** when the gateway is only known at runtime
   (e.g. it arrives via a QR code): `createCloudgateWebSockets({ baseUrl: () => getStoreBase(), ... })`.
   The function is re-read on every (re)connect, and connects are skipped

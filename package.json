@@ -1,6 +1,6 @@
 {
   "name": "@cloudgatedevs/cloudgate-client",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Dependency-free Cloudgate API, authentication and WebSocket helpers for any JavaScript framework or Node.js.",
   "type": "module",
   "main": "./src/index.js",
@@ -14,7 +14,9 @@
   },
   "files": [
     "src/index.js",
+    "src/app-proxy.js",
     "src/auth.js",
+    "src/websocket-auth.js",
     "src/websockets.js",
     "index.d.ts",
     "README.md",

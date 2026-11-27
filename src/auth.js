@@ -13,6 +13,8 @@
 // Web APIs only). SSR-safe: everything no-ops without a window.
 // ============================================================
 
+import { registerWebSocketAuth } from './websocket-auth.js';
+
 export const IDP_ACCESS_TOKEN_KEY = "idp_access_token";
 export const IDP_REFRESH_TOKEN_KEY = "idp_refresh_token";
 export const IDP_ACCESS_TOKEN_EXPIRY_KEY = "idp_access_token_expiry";
@@ -84,6 +86,7 @@ function getWindow() {
  * @param {object} options
  * @param {string}  options.idpBaseUrl   IdP host, e.g. "https://idp.cloudgate.dev".
  * @param {string} [options.idpApiUrl]   API base for Refresh calls (defaults to idpBaseUrl).
+ * @param {string} [options.gatewayUrl] Workflow gateway allowed to use this browser session for WebSockets.
  * @param {string} [options.tenancyName] Tenancy. Falls back to ?idp_tenant / ?tenant
  *                                       query param, then the current subdomain.
  * @param {boolean|string} [options.requireLogin=false]
@@ -95,6 +98,7 @@ function getWindow() {
 export function createCloudgateAuth({
   idpBaseUrl,
   idpApiUrl = "",
+  gatewayUrl = "",
   tenancyName = "",
   requireLogin = false,
   allowTenantOverride = true,
@@ -434,7 +438,7 @@ export function createCloudgateAuth({
     };
   }
 
-  return {
+  const auth = {
     /** True when REQUIRE_LOGIN was configured on. */
     requireLogin: mustLogin,
     /** True when the IdP host + tenancy resolve (login flow usable). */
@@ -466,4 +470,6 @@ export function createCloudgateAuth({
       return t ? { Authorization: `Bearer ${t}` } : {};
     },
   };
+  registerWebSocketAuth(auth, { storage: store, apiUrl, gatewayUrl, tenancyName: resolveTenant });
+  return auth;
 }
