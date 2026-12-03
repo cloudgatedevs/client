@@ -476,3 +476,7 @@ npm publish          # publishConfig.access is already "public"
 ## License
 
 MIT © Cloudgate Devs
+
+## Optional app and business SDKs
+
+This package stays dependency-free and framework-independent. Use `@cloudgatedevs/cloudgate-app` for native platform APIs and optional owner controls, agents and AI building without a business shell or theme. Use `@cloudgatedevs/cloudgate-client-react` for the business back office and widgets. Both build on this core; templates are optional. Inspect the installed versions and exports before integrating.
